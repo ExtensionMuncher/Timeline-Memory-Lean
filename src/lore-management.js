@@ -465,118 +465,14 @@ function endLoreManagementTool() {
 export function registerLoreTools() {
     const context = getContext();
     if (!context.ToolManager) {
-        error('ToolManager not available, cannot register lore tools');
+        error('ToolManager not available, cannot update lore tools');
         return;
     }
 
-    // Unregister existing tools first
+    // Lore-management function tools are intentionally disabled.
+    // Timeline Memory should stay focused on timeline summaries and chapter queries.
     unregisterLoreTools();
-
-    log('Registering lore management tools');
-
-    // Tool: list_entries
-    context.ToolManager.registerFunctionTool({
-        name: 'list_entries',
-        displayName: 'List Lorebook Entries',
-        description: 'List all entries in the character\'s assigned world info (lorebook). Returns the lorebook name, entry count, and details for each entry including uid, comment, keys, content, and settings. Use this to see what entries exist before editing them.',
-        stealth: false,
-        parameters: {
-            type: 'object',
-            properties: {},
-            required: []
-        },
-        action: async () => {
-            const result = await listEntries();
-            return JSON.stringify(result, null, 2);
-        },
-        shouldRegister: () => loreManagementState.active,
-        formatMessage: () => 'Listing lorebook entries...',
-    });
-
-    // Tool: edit_entry
-    context.ToolManager.registerFunctionTool({
-        name: 'edit_entry',
-        displayName: 'Edit Lorebook Entry',
-        description: 'Create, update, or delete an entry in the character\'s assigned world info (lorebook). For create/update, provide key (primary keywords array), content, and optionally keysecondary, comment, constant, and selective. For update/delete, uid is required.',
-        stealth: false,
-        parameters: {
-            type: 'object',
-            properties: {
-                action: {
-                    type: 'string',
-                    enum: ['create', 'update', 'delete'],
-                    description: 'The action to perform'
-                },
-                uid: {
-                    type: 'integer',
-                    description: 'Entry UID (required for update and delete)'
-                },
-                key: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Primary keywords that trigger this entry'
-                },
-                keysecondary: {
-                    type: 'array',
-                    items: { type: 'string' },
-                    description: 'Secondary keywords (used with selective mode)'
-                },
-                content: {
-                    type: 'string',
-                    description: 'The content/text of the entry'
-                },
-                comment: {
-                    type: 'string',
-                    description: 'Title/memo for the entry'
-                },
-                constant: {
-                    type: 'boolean',
-                    description: 'If true, entry is always active regardless of keywords'
-                },
-                selective: {
-                    type: 'boolean',
-                    description: 'If true, requires secondary keywords to also match'
-                }
-            },
-            required: ['action']
-        },
-        action: async (args) => {
-            return await editLorebookEntry(args);
-        },
-        shouldRegister: () => loreManagementState.active,
-        formatMessage: (args) => {
-            switch (args.action) {
-                case 'create':
-                    return 'Creating new entry...';
-                case 'update':
-                    return `Updating entry ${args.uid}...`;
-                case 'delete':
-                    return `Deleting entry ${args.uid}...`;
-                default:
-                    return 'Editing lorebook entry...';
-            }
-        },
-    });
-
-    // Tool: end_lore_management
-    context.ToolManager.registerFunctionTool({
-        name: 'end_lore_management',
-        displayName: 'End Lore Management',
-        description: 'Signal that you are done managing lorebooks. Call this when you have finished all lorebook edits.',
-        stealth: true,
-        parameters: {
-            type: 'object',
-            properties: {},
-            required: []
-        },
-        action: () => {
-            return endLoreManagementTool();
-        },
-        shouldRegister: () => loreManagementState.active,
-        formatMessage: () => 'Ending lore management session...',
-    });
-
-    log('Lore management tools registered');
+    log('Lore management function tools disabled');
 }
 
 /**
@@ -935,7 +831,7 @@ async function triggerLoreManagement() {
 
         try {
             // Trigger generation - SillyTavern will auto-continue after tool calls
-            // The end_lore_management tool (stealth) will handle cleanup when done
+            // Lore-management function tools are disabled in this focused build
             await executeSlashCommandsWithOptions('/trigger');
             log('Initial generation triggered successfully');
             return; // Success - exit the retry loop

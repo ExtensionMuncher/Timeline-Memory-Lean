@@ -53,24 +53,27 @@ export function addMessageButtons(message) {
 	const mes_id = Number(message.attr('mesid'));
 	const buttonbox = message.find('.extraMesButtons');
 
-	// Check if button already exists to prevent duplicates
-	if (buttonbox.find('.rmr-button').length) {
-		// Update existing button state instead of recreating
-		toggleChapterHighlight(buttonbox.find('.rmr-button'), mes_id);
+	const existingButton = buttonbox.find('.rmr-button');
+	if (!settings.show_buttons.includes(Buttons.STOP)) {
+		existingButton.remove();
 		return;
 	}
 
-	if (settings.show_buttons.includes(Buttons.STOP)) {
-		const newButton = $(endChapterDiv);
-		toggleChapterHighlight(newButton, mes_id);
+	if (existingButton.length) {
+		// Update existing button state instead of recreating it.
+		toggleChapterHighlight(existingButton, mes_id);
+		return;
+	}
 
-		// Smart positioning: insert after narrate button if it exists, otherwise prepend
-		const narrateButton = buttonbox.find('.mes_narrate');
-		if (narrateButton.length) {
-			narrateButton.after(newButton);
-		} else {
-			buttonbox.prepend(newButton);
-		}
+	const newButton = $(endChapterDiv);
+	toggleChapterHighlight(newButton, mes_id);
+
+	// Insert after SillyTavern's narrate button when present, otherwise prepend.
+	const narrateButton = buttonbox.find('.mes_narrate');
+	if (narrateButton.length) {
+		narrateButton.after(newButton);
+	} else {
+		buttonbox.prepend(newButton);
 	}
 }
 

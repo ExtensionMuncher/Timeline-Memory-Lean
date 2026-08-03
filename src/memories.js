@@ -1,8 +1,8 @@
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { MacrosParser, evaluateMacros } from "../../../../macros.js";
 import { getRegexedString, regex_placement } from '../../../regex/engine.js';
-import { getCharaFilename, escapeRegex, trimSpaces } from "../../../../utils.js";
-import { settings, ChapterEndMode } from "./settings.js";
+import { escapeRegex, trimSpaces } from "../../../../utils.js";
+import { settings } from "./settings.js";
 import { toggleChapterHighlight } from "./messages.js";
 import { debug } from "./logging.js";
 import { ConnectionManagerRequestService } from "../../../shared.js";
@@ -10,12 +10,7 @@ import { amount_gen, main_api, setExtensionPrompt, extension_prompt_types, exten
 import { oai_settings, openai_settings, chat_completion_sources, reasoning_effort_types } from "../../../../../scripts/openai.js";
 import { reasoning_templates } from "../../../../../scripts/reasoning.js";
 import { getPresetManager } from "../../../../../scripts/preset-manager.js";
-import { isLoreManagementActive } from "./lore-management.js";
-import { isAgenticTimelineFillActive } from "./agentic-timeline-fill.js";
-import { updateRetrievalProgress, isProgressVisible } from "./retrieval-progress.js";
-import { showLoadingScreen, hideLoadingScreen } from "./loading-screen.js";
 import { translate } from "../../../../../scripts/i18n.js";
-import { createChatBackup } from "./backup.js";
 
 const runSlashCommand = getContext().executeSlashCommandsWithOptions;
 const CHAT_COMPLETION_APIS = ['claude', 'openrouter', 'windowai', 'scale', 'ai21', 'makersuite', 'vertexai', 'mistralai', 'custom', 'google', 'cohere', 'perplexity', 'groq', '01ai', 'nanogpt', 'deepseek', 'aimlapi', 'xai', 'pollinations', 'moonshot', 'zai'];
@@ -191,15 +186,11 @@ function getIncludeReasoning(profileId) {
 
 // Store timeline data
 let timelineData = [];
-let timelineFillResults = [];
-let currentChatContent = null; // Captured chat content for {{currentChat}} macro
 
 // Flag to track when we're doing internal generations (arc analyzer, queries, etc.)
 // This is used to prevent timeline injection during these operations
 let isInternalGeneration = false;
 
-// Flag to track when auto-summarize is running
-let isAutoSummarizing = false;
 
 // Session-level storage for arc analyzer state (persists until page refresh or chat change)
 let arcSessionState = {
@@ -235,62 +226,6 @@ const delay_ms = ()=> {
 }
 let last_gen_timestamp = 0;
 
-export function getTimelineFillResults() {
-	return Array.isArray(timelineFillResults) ? [...timelineFillResults] : [];
-}
-
-// Save timeline fill results to chat metadata
-async function saveTimelineFillResults() {
-	const context = getContext();
-	if (!context.chatMetadata) {
-		context.chatMetadata = {};
-	}
-	context.chatMetadata.timelineFillResults = timelineFillResults;
-	await context.saveMetadata();
-}
-
-export async function setTimelineFillResults(results) {
-	if (Array.isArray(results)) {
-		timelineFillResults = [...results];
-	} else {
-		timelineFillResults = [];
-	}
-	await saveTimelineFillResults();
-	// Update injection prompt with new data
-	updateTimelineInjection();
-}
-
-export async function resetTimelineFillResults() {
-	timelineFillResults = [];
-	await saveTimelineFillResults();
-	// Update injection prompt with new data
-	updateTimelineInjection();
-}
-
-/**
- * Get the current chat content captured at start of agentic timeline fill session
- * @returns {string|null} The chat content or null
- */
-export function getCurrentChatContent() {
-	return currentChatContent;
-}
-
-/**
- * Set the current chat content (called by agentic-timeline-fill.js)
- * @param {string|null} content - The chat content to store
- */
-export function setCurrentChatContent(content) {
-	currentChatContent = content;
-	debug('Set currentChatContent:', content ? `${content.length} chars` : 'null');
-}
-
-/**
- * Clear the current chat content
- */
-export function clearCurrentChatContent() {
-	currentChatContent = null;
-	debug('Cleared currentChatContent');
-}
 
 export function getTimelineEntries() {
 	return Array.isArray(timelineData) ? [...timelineData] : [];
@@ -473,22 +408,6 @@ function buildOverridePayload(profileId, maxTokens) {
 	return {};
 }
 
-function bookForChar(characterId) {
-	debug('getting books for character', characterId);
-	let char_data, char_file;
-	if (characterId.endsWith('png')) {
-		char_data = getContext().characters.find((e) => e.avatar === characterId);
-		char_file = getCharaFilename(null, {'manualAvatarKey':characterId});
-	}
-	else {
-		char_data = getContext().characters[characterId];
-		char_file = getCharaFilename(characterId);
-	}
-	if (char_file in settings.book_assignments) {
-		return settings.book_assignments[char_file];
-	}
-	return "";
-}
 
 // Initialize the timeline macro
 export function initTimelineMacro() {
@@ -515,7 +434,6 @@ export function initTimelineMacro() {
 	MacrosParser.registerMacro('chapter', async () => {
 		if (!timelineData || timelineData.length === 0) return '';
 
-		const chat = getContext().chat;
 		const chaptersContent = [];
 		
 		for (let i = 0; i < timelineData.length; i++) {
@@ -559,24 +477,6 @@ export function initTimelineMacro() {
         return items; // Macros engine will stringify this array
     }, 'Visible chat history as JSON array of { id, name, role, text }');
 
-    MacrosParser.registerMacro('timelineResponses', () => {
-        if (!Array.isArray(timelineFillResults) || timelineFillResults.length === 0) {
-            return [];
-        }
-        // For agentic mode, return just the plaintext response
-        if (timelineFillResults.length === 1 && timelineFillResults[0].mode === 'agentic') {
-            return timelineFillResults[0].response || '';
-        }
-        // For static mode, return the full JSON array
-        return timelineFillResults;
-    }, 'Latest timeline fill query results - plaintext for agentic mode, JSON array for static mode');
-
-    // Register currentChat macro - returns the chat content captured at start of agentic timeline fill session
-    MacrosParser.registerMacro('currentChat', () => {
-        const content = getCurrentChatContent();
-        if (!content) return '';
-        return content;
-    }, 'Chat content captured at start of agentic timeline fill session (only available during agentic mode)');
 
     // Register lastMessageId macro - returns the ID of the most recent message
     MacrosParser.registerMacro('lastMessageId', () => {
@@ -609,29 +509,14 @@ export function initTimelineMacro() {
 const TIMELINE_INJECT_KEY = 'TIMELINE_MEMORY_INJECT';
 
 /**
- * Check if timeline injection should be active
- * Returns false during internal generations (arc analyzer, queries), lore management, or agentic timeline fill
- * @returns {boolean}
+ * Check if timeline injection should be active.
+ * Internal extension generations suppress the injection so the extension does not feed its own output back into itself.
  */
 function shouldInjectTimeline() {
-    // Don't inject during internal extension generations
     if (isInternalGeneration) {
         debug('Timeline injection skipped: internal generation in progress');
         return false;
     }
-
-    // Don't inject during lore management mode
-    if (isLoreManagementActive()) {
-        debug('Timeline injection skipped: lore management active');
-        return false;
-    }
-
-    // Don't inject during agentic timeline fill mode
-    if (isAgenticTimelineFillActive()) {
-        debug('Timeline injection skipped: agentic timeline fill active');
-        return false;
-    }
-
     return true;
 }
 
@@ -640,24 +525,15 @@ function shouldInjectTimeline() {
  * Called when settings change or timeline data is updated
  */
 export function updateTimelineInjection() {
-    // Clear injection if disabled or if lore management is active
+    // Guard: settings not yet loaded (race condition during startup)
+    if (!settings) {
+        debug('Timeline injection skipped: settings not loaded');
+        return;
+    }
+
     if (!settings.inject_enabled) {
         setExtensionPrompt(TIMELINE_INJECT_KEY, '', extension_prompt_types.IN_CHAT, 0);
         debug('Timeline injection disabled');
-        return;
-    }
-
-    // Clear injection during lore management mode
-    if (isLoreManagementActive()) {
-        setExtensionPrompt(TIMELINE_INJECT_KEY, '', extension_prompt_types.IN_CHAT, 0);
-        debug('Timeline injection cleared: lore management active');
-        return;
-    }
-
-    // Clear injection during agentic timeline fill mode
-    if (isAgenticTimelineFillActive()) {
-        setExtensionPrompt(TIMELINE_INJECT_KEY, '', extension_prompt_types.IN_CHAT, 0);
-        debug('Timeline injection cleared: agentic timeline fill active');
         return;
     }
 
@@ -668,16 +544,13 @@ export function updateTimelineInjection() {
 
     // Replace timeline-specific macros
     const timelineContext = evaluateMacros('{{timeline}}', {});
-    const timelineResponsesContext = evaluateMacros('{{timelineResponses}}', {});
     const lastMessageId = evaluateMacros('{{lastMessageId}}', {});
     const firstIncludedMessageId = evaluateMacros('{{firstIncludedMessageId}}', {});
 
     // Convert to strings if they're arrays/objects
     const timelineStr = typeof timelineContext === 'string' ? timelineContext : JSON.stringify(timelineContext, null, 2);
-    const timelineResponsesStr = typeof timelineResponsesContext === 'string' ? timelineResponsesContext : JSON.stringify(timelineResponsesContext, null, 2);
 
     prompt = prompt.replace(/{{timeline}}/gi, timelineStr);
-    prompt = prompt.replace(/{{timelineResponses}}/gi, timelineResponsesStr);
     prompt = prompt.replace(/{{lastMessageId}}/gi, String(lastMessageId));
     prompt = prompt.replace(/{{firstIncludedMessageId}}/gi, String(firstIncludedMessageId));
 
@@ -688,7 +561,7 @@ export function updateTimelineInjection() {
     const depth = settings.inject_depth || 0;
     const role = settings.inject_role ?? extension_prompt_roles.SYSTEM;
 
-    // Use a filter function to prevent injection during internal generations and lore management
+    // Prevent injection during internal extension generations.
     const injectionFilter = () => shouldInjectTimeline();
 
     setExtensionPrompt(
@@ -712,14 +585,10 @@ export function loadTimelineData() {
 	} else {
 		timelineData = [];
 	}
-	// Also load timeline fill results from metadata
-	if (Array.isArray(context.chatMetadata?.timelineFillResults)) {
-		timelineFillResults = context.chatMetadata.timelineFillResults;
-	} else {
-		timelineFillResults = [];
+	// Update injection prompt with new data (if settings are loaded)
+	if (settings) {
+		updateTimelineInjection();
 	}
-	// Update injection prompt with new data
-	updateTimelineInjection();
 }
 
 // Save timeline data to chat metadata
@@ -762,84 +631,51 @@ function addChapterToTimeline(summary, startMsgId, endMsgId) {
 	debug('Added chapter to timeline:', newChapter);
 }
 
-// Migrate old timeline entries - timestamp removal, plaintext format conversion, and scene->chapter key migration
+// Migrate supported legacy timeline entries: plaintext chapter lists and timestamped objects.
 export function migrateTimelineData() {
-	let migrated = 0;
-	let convertedFromPlaintext = false;
-	let hadTimestamps = false;
-	let convertedSceneToChapter = false;
+    let migrated = 0;
+    let convertedFromPlaintext = false;
+    let hadTimestamps = false;
+    const context = getContext();
 
-	if (!timelineData || timelineData.length === 0) {
-		return { migrated: 0, hadTimestamps: false, convertedFromPlaintext: false, convertedSceneToChapter: false };
-	}
+    if (context.chatMetadata?.timeline && typeof context.chatMetadata.timeline === 'string') {
+        const plaintextTimeline = context.chatMetadata.timeline;
+        const chapterRegex = /Chapter\s+(\d+)\s+\(Messages\s+(\d+)-(\d+)\):\s+(.+?)(?=\n\nChapter\s+\d+|$)/gs;
+        const newTimeline = [];
+        let match;
 
-	// Check if we need to convert from plaintext format
-	// Old plaintext format detection: if timeline is a string instead of array
-	const context = getContext();
-	if (context.chatMetadata?.timeline && typeof context.chatMetadata.timeline === 'string') {
-		// Parse old plaintext format: "Scene X (Messages Y-Z): Summary" or "Chapter X (Messages Y-Z): Summary"
-		const plaintextTimeline = context.chatMetadata.timeline;
-		const chapterRegex = /(?:Scene|Chapter)\s+(\d+)\s+\(Messages\s+(\d+)-(\d+)\):\s+(.+?)(?=\n\n(?:Scene|Chapter)\s+\d+|$)/gs;
-		const newTimeline = [];
-		let match;
+        while ((match = chapterRegex.exec(plaintextTimeline)) !== null) {
+            newTimeline.push({
+                summary: match[4].trim(),
+                startMsgId: parseInt(match[2]),
+                endMsgId: parseInt(match[3]),
+            });
+            migrated++;
+        }
 
-		while ((match = chapterRegex.exec(plaintextTimeline)) !== null) {
-			newTimeline.push({
-				summary: match[4].trim(),
-				startMsgId: parseInt(match[2]),
-				endMsgId: parseInt(match[3])
-			});
-			migrated++;
-		}
+        if (newTimeline.length > 0) {
+            timelineData = newTimeline;
+            convertedFromPlaintext = true;
+        }
+    }
 
-		if (newTimeline.length > 0) {
-			timelineData = newTimeline;
-			convertedFromPlaintext = true;
-			debug(`Converted ${migrated} chapters from plaintext format to structured format`);
-		}
-	}
+    if (Array.isArray(timelineData) && timelineData.some(chapter => 'timestamp' in chapter)) {
+        hadTimestamps = true;
+        timelineData = timelineData.map(chapter => {
+            if (!('timestamp' in chapter)) return chapter;
+            if (!convertedFromPlaintext) migrated++;
+            const chapterWithoutTimestamp = { ...chapter };
+            delete chapterWithoutTimestamp.timestamp;
+            return chapterWithoutTimestamp;
+        });
+    }
 
-	// Check if any entries have timestamps (for backward compatibility)
-	const hasTimestamps = timelineData.some(chapter => 'timestamp' in chapter);
+    if (convertedFromPlaintext || hadTimestamps) {
+        saveTimelineData();
+        debug(`Migration complete: ${migrated} entries updated`);
+    }
 
-	if (hasTimestamps) {
-		hadTimestamps = true;
-		// Remove timestamp from each chapter
-		timelineData = timelineData.map(chapter => {
-			if ('timestamp' in chapter) {
-				if (!convertedFromPlaintext) migrated++;
-				// Create new object without timestamp
-				const { timestamp, ...chapterWithoutTimestamp } = chapter;
-				return chapterWithoutTimestamp;
-			}
-			return chapter;
-		});
-	}
-
-	// Also migrate chat metadata that may have scene markers
-	if (context.chat && context.chat.length > 0) {
-		let chatUpdated = false;
-		context.chat.forEach(message => {
-			if (message.extra?.rmr_scene) {
-				delete message.extra.rmr_scene;
-				message.extra.rmr_chapter = true;
-				chatUpdated = true;
-				convertedSceneToChapter = true;
-			}
-		});
-		if (chatUpdated) {
-			context.saveChat();
-			debug('Migrated scene markers to chapter markers in chat');
-		}
-	}
-
-	// Save the updated timeline if we made any changes
-	if (convertedFromPlaintext || hasTimestamps || convertedSceneToChapter) {
-		saveTimelineData();
-		debug(`Migration complete: ${migrated} entries updated`);
-	}
-
-	return { migrated, hadTimestamps, convertedFromPlaintext, convertedSceneToChapter };
+    return { migrated, hadTimestamps, convertedFromPlaintext };
 }
 
 // Remove a chapter from the timeline
@@ -975,31 +811,6 @@ async function processMessageSlice(mes_id, count=0, start=0) {
 	return message_history;
 }
 
-async function swapProfile(profileId = null) {
-	let swapped = false;
-	if (!extension_settings.connectionManager?.profiles || !extension_settings.connectionManager?.selectedProfile) {
-		debug('Connection Manager extension not available');
-		return false;
-	}
-	const current = extension_settings.connectionManager.selectedProfile;
-	const profile_list = extension_settings.connectionManager.profiles;
-	let target_id = profileId || settings.profile;
-	if (commandArgs?.profile) target_id = commandArgs.profile;
-	if (current != target_id) {
-		// we have to swap
-		debug('swapping profile');
-		swapped = current;
-		if (profile_list.findIndex(p => p.id === target_id) < 0) {
-			oopsToast("Invalid connection profile override; using current profile.");
-			return false
-		}
-		$('#connection_profiles').val(target_id);
-		document.getElementById('connection_profiles').dispatchEvent(new Event('change'));
-		await new Promise((resolve) => getContext().eventSource.once(getContext().event_types.CONNECTION_PROFILE_LOADED, resolve));
-	}
-	return swapped;
-}
-
 async function genSummaryWithSlash(history, id=0, { resummarizeChapterNumber = null } = {}) {
 	// Initialize commandArgs if not set
 	if (!commandArgs) {
@@ -1130,14 +941,6 @@ async function genSummaryWithSlash(history, id=0, { resummarizeChapterNumber = n
 	}
 }
 
-async function generateMemory(message) {
-	const mes_id = Number(message.attr('mesid'));
-
-	const memory_history = await processMessageSlice(mes_id, settings.memory_span);
-	debug('memory history', memory_history);
-	const memory_context = memory_history.map((it) => `${it.name}: ${it.mes}`).join("\n\n");
-	return await genSummaryWithSlash(memory_context);
-}
 
 async function reasoningParser(str, profileId, { strict=true } = {}) {
     const profiles = extension_settings?.connectionManager?.profiles || [];
@@ -1148,7 +951,7 @@ async function reasoningParser(str, profileId, { strict=true } = {}) {
     }
 
     const templateName = profile['reasoning-template'];
-    console.log(templateName);
+    debug('Reasoning template:', templateName);
     const template = reasoning_templates.find(t => t.name === templateName);
     if (template) {
         const regex = new RegExp(`${(strict ? '^\\s*?' : '')}${escapeRegex(template.prefix)}(.*?)${escapeRegex(template.suffix)}`, 's');
@@ -1170,422 +973,6 @@ async function reasoningParser(str, profileId, { strict=true } = {}) {
        // const parsed = parser.parse(content);
     }
 }
-
-function stripCodeFences(text) {
-	if (typeof text !== 'string') {
-		return '';
-	}
-	let cleaned = text.trim();
-	const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
-	if (fenceMatch) {
-		cleaned = fenceMatch[1].trim();
-	}
-	return cleaned;
-}
-
-function extractJsonArrayFromText(text) {
-	if (!text) {
-		return null;
-	}
-	const cleaned = stripCodeFences(text);
-	const firstBracket = cleaned.indexOf('[');
-	const lastBracket = cleaned.lastIndexOf(']');
-
-	if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
-		const candidate = cleaned.slice(firstBracket, lastBracket + 1);
-		try {
-			return JSON.parse(candidate);
-		} catch (error) {
-			debug('Failed to parse candidate JSON array:', error);
-		}
-	}
-
-	try {
-		return JSON.parse(cleaned);
-	} catch (error) {
-		debug('Failed to parse full response as JSON:', error);
-		return null;
-	}
-}
-
-function coerceChapterNumber(value) {
-	const num = Number(value);
-	if (!Number.isFinite(num)) {
-		return null;
-	}
-	const int = Math.floor(num);
-	return int >= 1 ? int : null;
-}
-
-function uniqueSortedChapters(chapters) {
-	return Array.from(new Set(chapters.filter((num) => typeof num === 'number')))
-		.sort((a, b) => a - b);
-}
-
-function chaptersAreContiguous(chapters) {
-	if (chapters.length <= 1) {
-		return true;
-	}
-	for (let i = 1; i < chapters.length; i++) {
-		if (chapters[i] !== chapters[i - 1] + 1) {
-			return false;
-		}
-	}
-	return true;
-}
-
-function normalizeTimelineFillItem(item, index) {
-	const errors = [];
-	if (!item || typeof item !== 'object') {
-		errors.push(`Item at index ${index} is not an object.`);
-		return { errors };
-	}
-
-	const query = typeof item.query === 'string' ? item.query.trim() : '';
-	if (!query) {
-		errors.push(`Item ${index} is missing a valid "query" string.`);
-	}
-
-	const collectedChapters = [];
-	const chapterArrays = [
-		item.chapters,
-		item.chapterNumbers,
-		item.chapter_ids,
-		Array.isArray(item.chapterRange) && item.chapterRange.length === 2 ? item.chapterRange : null,
-	];
-
-	for (const candidate of chapterArrays) {
-		if (Array.isArray(candidate)) {
-			for (const value of candidate) {
-				const num = coerceChapterNumber(value);
-				if (num !== null) {
-					collectedChapters.push(num);
-				}
-			}
-		}
-	}
-
-	const singleChapterCandidates = [
-		item.chapter,
-		item.chapterNumber,
-		item.chapter_id,
-	];
-
-	for (const candidate of singleChapterCandidates) {
-		const num = coerceChapterNumber(candidate);
-		if (num !== null) {
-			collectedChapters.push(num);
-		}
-	}
-
-	let rangeStart = coerceChapterNumber(
-		item.startChapter ?? item.chapterStart ?? item.range?.start ?? item.range?.from,
-	);
-	let rangeEnd = coerceChapterNumber(
-		item.endChapter ?? item.chapterEnd ?? item.range?.end ?? item.range?.to,
-	);
-
-	if (Array.isArray(item.range) && item.range.length === 2) {
-		const [a, b] = item.range;
-		const rangeValues = [coerceChapterNumber(a), coerceChapterNumber(b)];
-		if (rangeValues[0] !== null && rangeValues[1] !== null) {
-			rangeStart = rangeValues[0];
-			rangeEnd = rangeValues[1];
-		}
-	}
-
-	if (rangeStart !== null && rangeEnd !== null) {
-		if (rangeEnd < rangeStart) {
-			[rangeStart, rangeEnd] = [rangeEnd, rangeStart];
-		}
-		for (let chapter = rangeStart; chapter <= rangeEnd; chapter++) {
-			collectedChapters.push(chapter);
-		}
-	}
-
-	const chapters = uniqueSortedChapters(collectedChapters);
-	if (!chapters.length) {
-		errors.push(`Item ${index} must include either "chapters" array, a single "chapter", or a "startChapter"/"endChapter" range.`);
-	}
-
-	return {
-		errors,
-		item: {
-			query,
-			chapters,
-			startChapter: chapters.length ? chapters[0] : null,
-			endChapter: chapters.length ? chapters[chapters.length - 1] : null,
-		},
-	};
-}
-
-function validateTimelineFillItems(rawItems) {
-	if (!Array.isArray(rawItems)) {
-		throw new Error('Timeline fill response must be a JSON array.');
-	}
-
-	const normalized = [];
-	const errors = [];
-
-	rawItems.forEach((entry, index) => {
-		const result = normalizeTimelineFillItem(entry, index);
-		if (result.errors.length) {
-			errors.push(...result.errors);
-			return;
-		}
-		normalized.push(result.item);
-	});
-
-	if (errors.length) {
-		throw new Error(errors.join('\n'));
-	}
-
-	return normalized;
-}
-
-export async function runTimelineFill({ profileOverride, quiet = true } = {}) {
-	// Create a backup before any operations
-	await createChatBackup('timeline fill');
-
-	// Show loading screen if enabled (no abort callback for static timeline fill)
-	if (settings.loading_screen_enabled) {
-		showLoadingScreen('timeline-fill');
-	}
-
-	loadTimelineData();
-
-	const profileId = profileOverride || settings.timeline_fill_profile;
-	if (!profileId) {
-		throw new Error('Timeline fill profile is not configured. Please select one in the settings.');
-	}
-
-	// Mark as internal generation to prevent timeline injection
-	isInternalGeneration = true;
-
-	const context = getContext();
-	const timelineMacroResult = evaluateMacros('{{timeline}}', {}) ?? [];
-	const historyMacroResult = evaluateMacros('{{chapterHistory}}', {}) ?? [];
-
-	const timelineContext = typeof timelineMacroResult === 'string'
-		? timelineMacroResult
-		: JSON.stringify(timelineMacroResult, null, 2);
-
-	const historyContext = typeof historyMacroResult === 'string'
-		? historyMacroResult
-		: JSON.stringify(historyMacroResult, null, 2);
-
-	let userPrompt = settings.timeline_fill_prompt_template || '';
-	userPrompt = userPrompt.replace(/{{timeline}}/gi, timelineContext);
-	userPrompt = userPrompt.replace(/{{chapterHistory}}/gi, historyContext);
-	userPrompt = context.substituteParams(userPrompt, context.name1, context.name2);
-
-	let systemPrompt = settings.timeline_fill_system_prompt || '';
-	if (systemPrompt) {
-		systemPrompt = systemPrompt.replace(/{{timeline}}/gi, timelineContext);
-		systemPrompt = systemPrompt.replace(/{{chapterHistory}}/gi, historyContext);
-		systemPrompt = context.substituteParams(systemPrompt, context.name1, context.name2);
-	}
-
-	const messages = [];
-	if (systemPrompt) {
-		messages.push({ role: 'system', content: systemPrompt });
-	}
-	messages.push({ role: 'user', content: userPrompt });
-
-	try {
-		debug('Timeline fill request messages:', messages);
-
-		const maxTokens = await getMaxTokensForProfile(profileId);
-		const overridePayload = buildOverridePayload(profileId, maxTokens);
-		const reasoningEffort = getReasoningEffort(profileId);
-		if (reasoningEffort !== undefined) {
-			overridePayload.reasoning_effort = reasoningEffort;
-		}
-		const includeReasoning = getIncludeReasoning(profileId);
-		if (includeReasoning !== undefined) {
-			overridePayload.include_reasoning = includeReasoning;
-		}
-
-		const result = await ConnectionManagerRequestService.sendRequest(
-			profileId,
-			messages,
-			maxTokens,
-			{
-				includePreset: true,
-				includeInstruct: true,
-				stream: false,
-			},
-			overridePayload,
-		);
-
-		const rawContent = result?.content || result || '';
-		const parsedReasoning = await reasoningParser(rawContent, profileId, { strict: false });
-		const content = parsedReasoning ? parsedReasoning.content : rawContent;
-
-		debug('Timeline fill raw response:', content);
-
-		const parsed = extractJsonArrayFromText(content);
-		let items = [];
-
-		if (Array.isArray(parsed)) {
-			items = parsed;
-		} else if (parsed?.queries && Array.isArray(parsed.queries)) {
-			items = parsed.queries;
-		} else if (parsed?.timelineQueries && Array.isArray(parsed.timelineQueries)) {
-			items = parsed.timelineQueries;
-		} else {
-			throw new Error('Timeline fill response did not include a JSON array of queries.');
-		}
-
-		const tasks = validateTimelineFillItems(items);
-		const aggregatedResults = [];
-		const previousCommandArgs = commandArgs;
-		commandArgs = { ...(previousCommandArgs || {}), quiet };
-
-		await setTimelineFillResults([]);
-
-		// Count total queries for progress tracking (excluding those that exceed the chapter limit)
-		const chapterLimit = settings.query_chapter_limit || 0;
-		const queryLimit = settings.timeline_fill_query_limit || 0;
-		let totalQueries = 0;
-		for (const task of tasks) {
-			const { chapters } = task;
-			if (!chapters.length) continue;
-			const contiguous = chaptersAreContiguous(chapters);
-			// Range queries count as 1, non-contiguous chapters count individually
-			// Skip range queries that exceed the chapter limit (if limit is set)
-			if (contiguous && chapters.length > 1) {
-				if (chapterLimit === 0 || chapters.length <= chapterLimit) {
-					totalQueries += 1;
-				}
-			} else {
-				totalQueries += chapters.length;
-			}
-		}
-
-		// Apply query limit if set
-		if (queryLimit > 0 && totalQueries > queryLimit) {
-			debug(`Timeline fill limiting queries from ${totalQueries} to ${queryLimit}`);
-			totalQueries = queryLimit;
-		}
-
-		// Switch to querying phase if progress is visible
-		if (isProgressVisible()) {
-			updateRetrievalProgress({ phase: 'querying', current: 0, total: totalQueries });
-		}
-
-		let completedQueries = 0;
-
-		try {
-			for (const task of tasks) {
-				const { query, chapters } = task;
-				if (!chapters.length) {
-					continue;
-				}
-
-				const contiguous = chaptersAreContiguous(chapters);
-				const start = chapters[0];
-				const end = chapters[chapters.length - 1];
-
-				if (contiguous && chapters.length > 1) {
-					// Skip queries that exceed the chapter limit (if limit is set)
-					if (chapterLimit > 0 && chapters.length > chapterLimit) {
-						debug(`Timeline fill skipping query: exceeds ${chapterLimit}-chapter limit (${chapters.length} chapters requested)`);
-						continue;
-					}
-					try {
-						const response = await queryChapters(start, end, query);
-						aggregatedResults.push({
-							mode: 'range',
-							query,
-							chapters,
-							startChapter: start,
-							endChapter: end,
-							response: String(response ?? ''),
-						});
-					} catch (error) {
-						debug('Timeline fill range query failed:', error);
-						aggregatedResults.push({
-							mode: 'range',
-							query,
-							chapters,
-							startChapter: start,
-							endChapter: end,
-							response: '',
-							error: error?.message || String(error),
-						});
-					}
-					completedQueries++;
-					if (isProgressVisible()) {
-						updateRetrievalProgress({ current: completedQueries, total: totalQueries });
-					}
-					// Stop if we've hit the query limit
-					if (queryLimit > 0 && completedQueries >= queryLimit) {
-						debug(`Timeline fill reached query limit of ${queryLimit}`);
-						break;
-					}
-				} else {
-					for (const chapter of chapters) {
-						// Stop if we've hit the query limit
-						if (queryLimit > 0 && completedQueries >= queryLimit) {
-							debug(`Timeline fill reached query limit of ${queryLimit}`);
-							break;
-						}
-						try {
-							const response = await queryChapter(chapter, query);
-							aggregatedResults.push({
-								mode: 'single',
-								query,
-								chapters: [chapter],
-								startChapter: chapter,
-								endChapter: chapter,
-								response: String(response ?? ''),
-							});
-						} catch (error) {
-							debug('Timeline fill chapter query failed:', error);
-							aggregatedResults.push({
-								mode: 'single',
-								query,
-								chapters: [chapter],
-								startChapter: chapter,
-								endChapter: chapter,
-								response: '',
-								error: error?.message || String(error),
-							});
-						}
-						completedQueries++;
-						if (isProgressVisible()) {
-							updateRetrievalProgress({ current: completedQueries, total: totalQueries });
-						}
-					}
-				}
-				// Stop outer loop if we've hit the query limit
-				if (queryLimit > 0 && completedQueries >= queryLimit) {
-					break;
-				}
-			}
-
-			// Mark as complete
-			if (isProgressVisible()) {
-				updateRetrievalProgress({ phase: 'complete', current: completedQueries, total: totalQueries, message: 'All queries complete!' });
-			}
-		} finally {
-			commandArgs = previousCommandArgs;
-		}
-
-		await setTimelineFillResults(aggregatedResults);
-		return aggregatedResults;
-	} catch (error) {
-		debug('Timeline fill failed:', error);
-		throw error;
-	} finally {
-		// Hide loading screen if it was shown
-		hideLoadingScreen();
-		// Always reset the flag when done
-		isInternalGeneration = false;
-	}
-}
-
 
 // Query a chapter with a specific question
 export async function queryChapter(chapterNumber, query) {
@@ -1712,7 +1099,6 @@ export async function queryChapter(chapterNumber, query) {
 			const content = result?.content || result || '';
 			const parsed_reasoning = await reasoningParser(content, settings.query_profile);
 			const final_content = parsed_reasoning ? parsed_reasoning.content : content;
-			console.log('final_content', final_content);
 			debug('Successfully used ConnectionManagerRequestService for query');
 			return final_content;
 		}
@@ -1883,7 +1269,6 @@ export async function queryChapters(startChapter, endChapter, query) {
 			const content = result?.content || result || '';
 			const parsed_reasoning = await reasoningParser(content, settings.query_profile);
 			const final_content = parsed_reasoning ? parsed_reasoning.content : content;
-			console.log('final_content', final_content);
 			debug('Successfully used ConnectionManagerRequestService for query');
 			return final_content;
 		}
@@ -1990,7 +1375,7 @@ async function generateChapterSummary(mes_id) {
 	const chat = getContext().chat;
 	// slice to just the history from this message
 	// slice to messages since the last chapter end, if there was one
-	let last_end = chat.slice(0, mes_id + 1).findLastIndex((it) => it.extra.rmr_chapter);
+	let last_end = chat.slice(0, mes_id + 1).findLastIndex((it) => it.extra?.rmr_chapter);
 	if (last_end < 0) { last_end = 0; }
 	const memory_history = await processMessageSlice(mes_id, 0, last_end);
 
@@ -2092,18 +1477,6 @@ export async function resummarizeChapter(chapterNumber, options = {}) {
 	return summary;
 }
 
-// Removed lorebook functionality - these functions are no longer needed
-export async function rememberEvent() {
-	oopsToast("Memory events are no longer saved to lorebooks. Chapters are now tracked in the timeline.");
-}
-
-export async function logMessage() {
-	oopsToast("Message logging to lorebooks has been removed. Use chapter summaries instead.");
-}
-
-export async function fadeMemories() {
-    // No longer needed
-}
 
 // ---- Arc Analyzer ----
 
@@ -2766,196 +2139,3 @@ export async function analyzeArcs(profileOverride = null, forceReanalyze = false
     }
 }
 
-// ============================================================================
-// AUTO-SUMMARIZE FUNCTIONS
-// ============================================================================
-
-/**
- * Get the last chapter end message ID from timeline data
- * @returns {number} The last chapter end message ID, or 0 if no chapters exist
- */
-function getLastChapterEndId() {
-    const timeline = getTimelineEntries();
-    if (!timeline || timeline.length === 0) return 0;
-    return timeline[timeline.length - 1].endMsgId;
-}
-
-/**
- * Check if auto-summarize should trigger and run it if conditions are met.
- * Called after each CHARACTER_MESSAGE_RENDERED event.
- */
-export async function checkAutoSummarize() {
-    // Skip if disabled
-    if (!settings.auto_summarize_enabled) return;
-
-    // Skip if already running
-    if (isAutoSummarizing) return;
-
-    // Skip if internal generation is happening (e.g., arc analyzer, queries)
-    if (isInternalGeneration) return;
-
-    // Skip if lore management or agentic timeline fill is active
-    if (isLoreManagementActive()) return;
-    if (isAgenticTimelineFillActive()) return;
-
-    const context = getContext();
-    const chat = context.chat;
-
-    // Skip if no chat
-    if (!chat || chat.length === 0) return;
-
-    const currentMsgId = chat.length - 1;
-
-    // Find last chapter end
-    const lastChapterEnd = getLastChapterEndId();
-    const messagesSinceChapter = currentMsgId - lastChapterEnd;
-
-    const N = settings.auto_summarize_threshold || 50;
-    const X = settings.auto_summarize_buffer || 10;
-
-    debug(`Auto-summarize check: messagesSinceChapter=${messagesSinceChapter}, threshold=${N}, buffer=${X}, needed=${N + X}`);
-
-    // Check if threshold is reached
-    if (messagesSinceChapter >= N + X) {
-        await performAutoSummarize(lastChapterEnd, currentMsgId, N, X);
-    }
-}
-
-/**
- * Perform auto-summarization: select endpoint and summarize
- * @param {number} lastChapterEnd - The last chapter end message ID
- * @param {number} currentMsgId - The current message ID
- * @param {number} N - Threshold setting
- * @param {number} X - Buffer setting
- */
-async function performAutoSummarize(lastChapterEnd, currentMsgId, N, X) {
-    isAutoSummarizing = true;
-    isInternalGeneration = true;
-
-    try {
-        // Range: from lastChapterEnd+1 to currentMsgId - X
-        const rangeStart = lastChapterEnd + 1;
-        const rangeEnd = currentMsgId - X;
-
-        if (rangeEnd <= rangeStart) {
-            debug('Auto-summarize: Not enough messages in valid range');
-            return;
-        }
-
-        infoToast('Auto-summarizing chapter...');
-
-        // Get endpoint from AI
-        const selectedEndpoint = await selectAutoSummarizeEndpoint(rangeStart, rangeEnd);
-
-        if (selectedEndpoint === null) {
-            // Error already shown
-            return;
-        }
-
-        if (selectedEndpoint < rangeStart || selectedEndpoint > rangeEnd) {
-            console.error('Auto-summarize: Invalid endpoint selected:', selectedEndpoint, 'valid range:', rangeStart, '-', rangeEnd);
-            errorToast('Auto-summarize failed: AI selected invalid endpoint');
-            return;
-        }
-
-        debug(`Auto-summarize: Selected endpoint ${selectedEndpoint} (range: ${rangeStart}-${rangeEnd})`);
-
-        // Summarize at selected endpoint
-        await summarizeChapter(selectedEndpoint, { quiet: true });
-
-        doneToast('Auto-summarize complete!');
-    } catch (err) {
-        console.error('Auto-summarize failed:', err);
-        errorToast('Auto-summarize failed: ' + err.message);
-    } finally {
-        isAutoSummarizing = false;
-        isInternalGeneration = false;
-    }
-}
-
-/**
- * Call AI to select the best chapter endpoint within the given message range
- * @param {number} rangeStart - First valid message ID
- * @param {number} rangeEnd - Last valid message ID
- * @returns {number|null} The selected endpoint message ID, or null on error
- */
-async function selectAutoSummarizeEndpoint(rangeStart, rangeEnd) {
-    const profileId = settings.auto_summarize_profile;
-    if (!profileId) {
-        errorToast('Select an Auto-Summarize profile first');
-        return null;
-    }
-
-    const context = getContext();
-    const chat = context.chat;
-
-    // Build messages in range (similar to chapterHistory format)
-    const messagesInRange = [];
-    for (let i = rangeStart; i <= rangeEnd; i++) {
-        const mes = chat[i];
-        if (!mes || mes.is_system) continue;
-        messagesInRange.push({
-            id: i,
-            name: mes.name || (mes.is_user ? context.name1 : context.name2),
-            role: mes.is_user ? 'user' : 'assistant',
-            text: mes.mes
-        });
-    }
-
-    if (messagesInRange.length === 0) {
-        errorToast('No valid messages in auto-summarize range');
-        return null;
-    }
-
-    // Build prompt
-    let prompt = settings.auto_summarize_prompt_template || '';
-    prompt = prompt.replace(/{{firstValidId}}/gi, String(rangeStart));
-    prompt = prompt.replace(/{{lastValidId}}/gi, String(rangeEnd));
-    prompt = prompt.replace(/{{messagesInRange}}/gi, JSON.stringify(messagesInRange, null, 2));
-    prompt = context.substituteParams(prompt, context.name1, context.name2);
-
-    let systemPrompt = settings.auto_summarize_system_prompt || '';
-    systemPrompt = context.substituteParams(systemPrompt, context.name1, context.name2);
-
-    const messages = [];
-    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-    messages.push({ role: 'user', content: prompt });
-
-    const maxTokens = await getMaxTokensForProfile(profileId);
-    const overridePayload = buildOverridePayload(profileId, maxTokens);
-    const reasoningEffort = getReasoningEffort(profileId);
-    if (reasoningEffort !== undefined) overridePayload.reasoning_effort = reasoningEffort;
-    const includeReasoning = getIncludeReasoning(profileId);
-    if (includeReasoning !== undefined) overridePayload.include_reasoning = includeReasoning;
-
-    debug('Auto-summarize: Sending request to select endpoint...');
-
-    const result = await ConnectionManagerRequestService.sendRequest(
-        profileId,
-        messages,
-        maxTokens,
-        { includePreset: true, includeInstruct: true, stream: false },
-        overridePayload,
-    );
-
-    const content = result?.content || result || '';
-    const parsed = await reasoningParser(content, profileId);
-    const finalContent = parsed ? parsed.content : content;
-
-    debug('Auto-summarize: AI response:', finalContent);
-
-    // Parse JSON response
-    const unfenced = stripJsonFences(finalContent);
-    try {
-        const obj = JSON.parse(unfenced);
-        const endpoint = obj.chapterEnd;
-        if (typeof endpoint !== 'number' || !Number.isInteger(endpoint)) {
-            throw new Error('chapterEnd is not an integer');
-        }
-        return endpoint;
-    } catch (e) {
-        console.error('Failed to parse auto-summarize response:', e, finalContent);
-        errorToast('Failed to parse AI response for endpoint selection');
-        return null;
-    }
-}
