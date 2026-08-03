@@ -1,4 +1,4 @@
-# Timeline Memory
+# Timeline Memory - Lean Edition
 
 Timeline Memory is a SillyTavern extension that divides long chats into summarized chapters, stores the exact message range behind each chapter, and gives the main model a way to retrieve the original chapter history when compact summaries are not enough.
 
@@ -115,7 +115,7 @@ A completed endpoint displays as a checked marker. Removing that marker removes 
 
 ### Arc Analyzer
 
-Arc Analyzer reads the currently visible chat and proposes narrative boundaries such as:
+Arc Analyzer reads only the **current unsummarized chapter range** and proposes narrative boundaries such as:
 
 - completed story beats
 - decisions or turning points
@@ -123,7 +123,9 @@ Arc Analyzer reads the currently visible chat and proposes narrative boundaries 
 - scene changes
 - transitions into a new phase
 
-Each proposal includes a title, brief arc summary, ending message ID, approximate length, and justification.
+Each proposal includes a title, brief arc summary, ending message ID, approximate length, and justification. Endpoint IDs are validated against the exact current-chapter transcript sent to the analyzer, so IDs from earlier timeline summaries are rejected.
+
+For unusually large current chapters, Arc Analyzer keeps the largest recent transcript window that fits the available context and warns before sending the request. The normal chapter summarizer still summarizes the full chapter range when an endpoint is approved.
 
 Arc Analyzer does not create chapters automatically. Select **Create Chapter Here** on a proposal to run the normal chapter-summarization process at that endpoint.
 
@@ -417,6 +419,13 @@ The lean-core pass also fixed or hardened several retained workflows:
 - imported configuration immediately refreshes buttons, tools, profiles, and timeline injection
 - **Export All** now preserves every retained preset rather than only the currently selected preset in each category
 - stray full-output console logging was removed
+- Arc Analyzer now builds its transcript from the stored current chapter boundary instead of depending on whether earlier chapter messages happen to be hidden
+- Arc Analyzer explicitly expands its own timeline/history placeholders, preventing macro-engine differences from breaking its request
+- malformed but recoverable JSON wrappers, code fences, trailing commas, alternate endpoint field names, and reasoning wrappers are handled safely
+- invalid or old-message endpoints are rejected before the popup appears
+- oversized analyzer requests are reduced before the API call rather than failing after tokens are spent
+- failed chapter summarization no longer marks an Arc Analyzer proposal as completed
+- profile overrides persist through **Re-analyze**, and analyzer errors now expose the underlying failure reason
 
 ## Removed Features
 
@@ -582,6 +591,14 @@ Removing the extension does not itself erase the metadata, but the timeline will
 - Connection Profile and provider behavior may vary between SillyTavern releases.
 
 # Troubleshooting
+
+## Arc Analyzer fails or returns no proposals
+
+- Confirm an **Arc Analyzer Profile** is selected and still exists in Connection Manager.
+- Check the error toast: API and parsing failures now include the underlying reason rather than only “Arc analysis failed.”
+- The analyzer requires at least two visible messages after the latest chapter endpoint.
+- Very large current chapters are automatically limited to a recent analysis window; a warning identifies when this happens.
+- The model must return endpoint IDs found in the supplied current-chapter transcript. Responses using old timeline IDs are rejected.
 
 ## The End Chapter button does not appear
 

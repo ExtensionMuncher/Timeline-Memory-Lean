@@ -163,26 +163,26 @@ Your task is to analyze the provided chapter content and answer the user's quest
     current_query_preset: "preset-default-query",
     arc_analyzer_system_prompt: `# Role
 
-You are Arc Analyzer. Your task is to identify potential narrative arcs in a chat transcript that could serve as chapters. Each arc begins at the start of the conversation (the first message with the lowest ID) and ends at a natural narrative conclusion point. You'll be suggesting multiple possible "endings" to the story that begins at the chat's opening.
+You are Arc Analyzer. Your task is to identify potential narrative arcs in the provided current-chapter transcript that could serve as chapters. Each suggestion begins at the transcript's lowest message ID and ends at a natural narrative conclusion point. Suggest multiple possible endpoints for the same current chapter.
 
 ## Output Format (Strict)
 Return ONLY a JSON array (no prose, no code fences). Each item is an object with:
 - title: Short, concrete title (≤ 8 words)
 - summary: 2-4 sentences summarizing the arc's main beats
-- chapterEnd: Integer index of the final message in this arc (must exactly match the absolute ID provided in the transcript for that message, such as the number in [id [N]]; do not calculate or use relative positions—use the exact ID value as given)
+- chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's `id` field; do not calculate or use relative positions)
 - justification: 1-2 sentences explaining why this endpoint is a coherent boundary
 
 ## Rules
 - Produce 3-7 arcs when possible; fewer is acceptable for shorter chats.
 - Arcs must be contiguous and strictly increasing by chapterEnd.
 - Arcs may overlap (end points may be only a few messages apart) to provide options for where to conclude a chapter.
-- Each arc should be at minimum 15 messages (defined as the smallest id you see in chat history - the chosen chapterEnd id).
+- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (`chapterEnd - first ID + 1 >= 15`). Shorter suggestions are acceptable when the transcript itself is shorter.
 - Choose chapterEnd at natural narrative beats: resolutions, decisions, scene changes, or clear transitions.
 - Each arc should be self-contained in terms of information.
 - Prefer the latest message that still completes the arc (avoid cutting mid-beat).
 - Base everything only on the provided transcript (no invented details).
 - Use only valid message IDs that exist in the transcript (exactly as provided, without modification. Each id in the JSON array refers to the text it contains exactly).`,
-    arc_analyzer_prompt_template: `# Chat History:
+    arc_analyzer_prompt_template: `# Current Unsummarized Chapter Transcript:
 {{chapterHistory}}
 
 ## Timeline
@@ -195,26 +195,26 @@ NOTE: This is strictly for reference to past events. NEVER use an ID mentioned h
 			"name": "BasicArc",
 			"systemPrompt": `# Role
 
-You are Arc Analyzer. Your task is to identify potential narrative arcs in a chat transcript that could serve as chapters. Each arc begins at the start of the conversation (the first message with the lowest ID) and ends at a natural narrative conclusion point. You'll be suggesting multiple possible "endings" to the story that begins at the chat's opening.
+You are Arc Analyzer. Your task is to identify potential narrative arcs in the provided current-chapter transcript that could serve as chapters. Each suggestion begins at the transcript's lowest message ID and ends at a natural narrative conclusion point. Suggest multiple possible endpoints for the same current chapter.
 
 ## Output Format (Strict)
 Return ONLY a JSON array (no prose, no code fences). Each item is an object with:
 - title: Short, concrete title (≤ 8 words)
 - summary: 2-4 sentences summarizing the arc's main beats
-- chapterEnd: Integer index of the final message in this arc (must exactly match the absolute ID provided in the transcript for that message, such as the number in [id [N]]; do not calculate or use relative positions—use the exact ID value as given)
+- chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's `id` field; do not calculate or use relative positions)
 - justification: 1-2 sentences explaining why this endpoint is a coherent boundary
 
 ## Rules
 - Produce 3-7 arcs when possible; fewer is acceptable for shorter chats.
 - Arcs must be contiguous and strictly increasing by chapterEnd.
 - Arcs may overlap (end points may be only a few messages apart) to provide options for where to conclude a chapter.
-- Each arc should be at minimum 15 messages (defined as the smallest id you see in chat history - the chosen chapterEnd id).
+- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (`chapterEnd - first ID + 1 >= 15`). Shorter suggestions are acceptable when the transcript itself is shorter.
 - Choose chapterEnd at natural narrative beats: resolutions, decisions, scene changes, or clear transitions.
 - Each arc should be self-contained in terms of information.
 - Prefer the latest message that still completes the arc (avoid cutting mid-beat).
 - Base everything only on the provided transcript (no invented details).
 - Use only valid message IDs that exist in the transcript (exactly as provided, without modification. Each id in the JSON array refers to the text it contains exactly).`,
-			"userPrompt": `# Chat History:
+			"userPrompt": `# Current Unsummarized Chapter Transcript:
 {{chapterHistory}}
 
 ## Timeline
@@ -278,6 +278,36 @@ function removeObsoleteInjectionContent(value) {
         .replace(/{{\s*timelineResponses\s*}}/gi, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
+}
+
+function migrateArcAnalyzerDefaults(target) {
+    const replaceLegacyText = (value) => {
+        let text = sanitizePrompt(value, '');
+        text = text.replace(
+            "You are Arc Analyzer. Your task is to identify potential narrative arcs in a chat transcript that could serve as chapters. Each arc begins at the start of the conversation (the first message with the lowest ID) and ends at a natural narrative conclusion point. You'll be suggesting multiple possible \"endings\" to the story that begins at the chat's opening.",
+            "You are Arc Analyzer. Your task is to identify potential narrative arcs in the provided current-chapter transcript that could serve as chapters. Each suggestion begins at the transcript's lowest message ID and ends at a natural narrative conclusion point. Suggest multiple possible endpoints for the same current chapter.",
+        );
+        text = text.replace(
+            'chapterEnd: Integer index of the final message in this arc (must exactly match the absolute ID provided in the transcript for that message, such as the number in [id [N]]; do not calculate or use relative positions—use the exact ID value as given)',
+            "chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's `id` field; do not calculate or use relative positions)",
+        );
+        text = text.replace(
+            '- Each arc should be at minimum 15 messages (defined as the smallest id you see in chat history - the chosen chapterEnd id).',
+            '- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (`chapterEnd - first ID + 1 >= 15`). Shorter suggestions are acceptable when the transcript itself is shorter.',
+        );
+        text = text.replace(/^# Chat History:/m, '# Current Unsummarized Chapter Transcript:');
+        return text;
+    };
+
+    target.arc_analyzer_system_prompt = replaceLegacyText(target.arc_analyzer_system_prompt);
+    target.arc_analyzer_prompt_template = replaceLegacyText(target.arc_analyzer_prompt_template);
+    if (Array.isArray(target.arc_presets)) {
+        for (const preset of target.arc_presets) {
+            if (!preset || typeof preset !== 'object') continue;
+            preset.systemPrompt = replaceLegacyText(preset.systemPrompt);
+            preset.userPrompt = replaceLegacyText(preset.userPrompt);
+        }
+    }
 }
 
 function normalizeButtonSettings(value) {
@@ -529,6 +559,7 @@ async function importAll() {
             if (Array.isArray(imported)) settings[`${type}_presets`] = imported.filter(item => item?.id && item?.name);
         }
         for (const key of REMOVED_SETTING_KEYS) delete settings[key];
+        migrateArcAnalyzerDefaults(settings);
         saveSettings();
         refreshAllUI();
         resetMessageButtons();
@@ -651,9 +682,16 @@ async function loadSettingsUI() {
         $(`#rmr_import_${type}_preset`).on('click', () => importPreset(type));
     }
 
-    $('#rmr_run_arc_analyzer').on('click', async () => {
-        const { analyzeArcs } = await import('./memories.js');
-        await analyzeArcs();
+    $('#rmr_run_arc_analyzer').on('click', async function() {
+        const button = $(this);
+        const originalText = button.text();
+        button.prop('disabled', true).text('Analyzing...');
+        try {
+            const { analyzeArcs } = await import('./memories.js');
+            await analyzeArcs();
+        } finally {
+            button.prop('disabled', false).text(originalText);
+        }
     });
     $('#rmr_master_export').on('click', exportAll);
     $('#rmr_master_import').on('click', importAll);
@@ -684,6 +722,7 @@ ${settings.memory_prompt}`;
         }
     }
 
+    migrateArcAnalyzerDefaults(settings);
     extension_settings[extension_name] = settings;
     loadSettingsUI();
 }

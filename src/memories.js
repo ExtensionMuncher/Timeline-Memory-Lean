@@ -199,18 +199,27 @@ let arcSessionState = {
     completedArcEnds: new Set(),  // Set of chapterEnd values that have been completed
     summarizingArcEnd: null,      // The chapterEnd currently being summarized (null if none)
     currentOverlay: null,         // Reference to currently open popup overlay (for updating from background)
+    profileId: null,              // Profile used for this analysis session
 };
+
+let arcAnalysisInProgress = false;
+let arcAnalysisRequestId = 0;
 
 /**
  * Reset arc session state (call on chat change)
  */
 export function resetArcSessionState() {
+    arcAnalysisRequestId++;
+    arcAnalysisInProgress = false;
+    isInternalGeneration = false;
+    arcSessionState.currentOverlay?.remove?.();
     arcSessionState = {
         chatId: null,
         arcs: [],
         completedArcEnds: new Set(),
         summarizingArcEnd: null,
         currentOverlay: null,
+        profileId: null,
     };
 }
 
@@ -1415,6 +1424,7 @@ export async function summarizeChapter(messageOrId, options={}) {
 	}
 
 	doneToast(`Chapter ${timelineData.length} added to timeline.`);
+	return summary;
 }
 
 // Alias for backward compatibility
@@ -1482,42 +1492,272 @@ export async function resummarizeChapter(chapterNumber, options = {}) {
 
 function stripJsonFences(text) {
     if (typeof text !== 'string') return '';
-    const fenced = text.match(/```(?:json)?\n([\s\S]*?)\n```/i);
-    if (fenced && fenced[1]) return fenced[1].trim();
-    return text.trim();
+    const trimmed = text.trim().replace(/^\uFEFF/, '');
+    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+    return fenced?.[1]?.trim() || trimmed;
 }
 
-function tryParseJsonArray(text) {
-    try {
-        return JSON.parse(text);
-    } catch (_) {
-        // Try to extract first array
-        const start = text.indexOf('[');
-        const end = text.lastIndexOf(']');
-        if (start !== -1 && end !== -1 && end > start) {
-            const slice = text.slice(start, end + 1);
+function parseJsonCandidate(text) {
+    const cleaned = stripJsonFences(text);
+    const attempts = [cleaned];
+
+    // Models sometimes wrap the array in prose or in an object such as { "arcs": [...] }.
+    const firstArray = cleaned.indexOf('[');
+    const lastArray = cleaned.lastIndexOf(']');
+    if (firstArray >= 0 && lastArray > firstArray) {
+        attempts.push(cleaned.slice(firstArray, lastArray + 1));
+    }
+
+    const firstObject = cleaned.indexOf('{');
+    const lastObject = cleaned.lastIndexOf('}');
+    if (firstObject >= 0 && lastObject > firstObject) {
+        attempts.push(cleaned.slice(firstObject, lastObject + 1));
+    }
+
+    for (const candidate of [...new Set(attempts)]) {
+        try {
+            return JSON.parse(candidate);
+        } catch (_) {
+            // A trailing comma is a common otherwise-valid model formatting error.
             try {
-                return JSON.parse(slice);
-            } catch (_) { /* noop */ }
+                return JSON.parse(candidate.replace(/,\s*([}\]])/g, '$1'));
+            } catch (_) { /* try next candidate */ }
         }
     }
+
     return null;
 }
 
-function validateArcItems(items) {
+function unwrapArcItems(parsed) {
+    if (Array.isArray(parsed)) return parsed;
+    if (!parsed || typeof parsed !== 'object') return [];
+
+    const preferredKeys = ['arcs', 'chapters', 'suggestions', 'results', 'items'];
+    for (const key of preferredKeys) {
+        if (Array.isArray(parsed[key])) return parsed[key];
+    }
+
+    // Accept one valid-looking object as a single suggestion.
+    const hasEndpoint = ['chapterEnd', 'chapter_end', 'endMessageId', 'end_message_id', 'endpoint', 'messageId', 'message_id', 'end']
+        .some(key => parsed[key] !== undefined);
+    return hasEndpoint ? [parsed] : [];
+}
+
+function parseEndpoint(value) {
+    if (Number.isInteger(value)) return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+    const match = String(value ?? '').match(/-?\d+/);
+    return match ? Number(match[0]) : NaN;
+}
+
+function getArcField(item, keys) {
+    for (const key of keys) {
+        const value = item?.[key];
+        if (value !== undefined && value !== null) return value;
+    }
+    return undefined;
+}
+
+function validateArcItems(items, allowedIds = null) {
     if (!Array.isArray(items)) return [];
     const context = getContext();
     const maxId = (context.chat?.length ?? 1) - 1;
+    const allowed = allowedIds && typeof allowedIds.has === 'function' ? allowedIds : null;
+    const seen = new Set();
+
     return items
-        .map((it, idx) => {
-            const title = String(it?.title ?? '').trim();
-            const summary = String(it?.summary ?? '').trim();
-            const justification = String(it?.justification ?? '').trim();
-            const chapterEnd = Number(it?.chapterEnd);
-            const validId = Number.isInteger(chapterEnd) && chapterEnd >= 0 && chapterEnd <= maxId;
-            return validId && title && summary ? { title, summary, justification, chapterEnd, _idx: idx } : null;
+        .map((item, index) => {
+            const chapterEnd = parseEndpoint(getArcField(item, [
+                'chapterEnd', 'chapter_end', 'endMessageId', 'end_message_id',
+                'endpoint', 'messageId', 'message_id', 'end',
+            ]));
+            const validId = Number.isInteger(chapterEnd)
+                && chapterEnd >= 0
+                && chapterEnd <= maxId
+                && (!allowed || allowed.has(chapterEnd));
+            if (!validId || seen.has(chapterEnd)) return null;
+
+            const title = String(getArcField(item, ['title', 'arcTitle', 'arc_title', 'name']) ?? '').trim();
+            const summary = String(getArcField(item, ['summary', 'arcSummary', 'arc_summary', 'description']) ?? '').trim();
+            const justification = String(getArcField(item, ['justification', 'reason', 'rationale']) ?? '').trim();
+            if (!title || !summary) return null;
+
+            seen.add(chapterEnd);
+            return { title, summary, justification, chapterEnd, _idx: index };
         })
-        .filter(Boolean);
+        .filter(Boolean)
+        .sort((a, b) => a.chapterEnd - b.chapterEnd);
+}
+
+function describeError(error) {
+    const messages = [];
+    let current = error;
+    while (current && messages.length < 4) {
+        if (current.message && !messages.includes(current.message)) messages.push(current.message);
+        current = current.cause;
+    }
+    return messages.join(': ') || String(error || 'Unknown error');
+}
+
+function extractResponseContent(result) {
+    if (typeof result === 'string') return result;
+    if (!result || typeof result !== 'object') return '';
+    return String(
+        result.content
+        ?? result.text
+        ?? result.response
+        ?? result.message?.content
+        ?? result.choices?.[0]?.message?.content
+        ?? '',
+    );
+}
+
+function getCurrentChapterStartIndex() {
+    const context = getContext();
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+    let lastEnd = -1;
+
+    if (Array.isArray(timelineData) && timelineData.length) {
+        const storedEnd = Number(timelineData[timelineData.length - 1]?.endMsgId);
+        if (Number.isInteger(storedEnd)) lastEnd = Math.max(lastEnd, storedEnd);
+    }
+
+    for (let index = chat.length - 1; index >= 0; index--) {
+        if (chat[index]?.extra?.rmr_chapter) {
+            lastEnd = Math.max(lastEnd, index);
+            break;
+        }
+    }
+
+    return Math.min(chat.length, lastEnd + 1);
+}
+
+function getCurrentChapterMessages(startIndex = getCurrentChapterStartIndex()) {
+    const context = getContext();
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+    return chat
+        .map((message, id) => ({ message, id }))
+        .filter(({ message, id }) => id >= startIndex && !message?.is_system && String(message?.mes ?? '').trim())
+        .map(({ message, id }) => ({
+            id,
+            name: String(message?.name || (message?.is_user ? context.name1 : context.name2) || ''),
+            role: message?.is_user ? 'user' : 'assistant',
+            text: String(message?.mes || ''),
+        }));
+}
+
+function getTimelineForArcPrompt() {
+    if (!Array.isArray(timelineData) || !timelineData.length) return '[]';
+    return JSON.stringify(timelineData.map((chapter, index) => ({
+        chapter_id: index + 1,
+        message_range: { start: chapter.startMsgId, end: chapter.endMsgId },
+        summary: chapter.summary,
+    })), null, 2);
+}
+
+function applyArcPromptMacros(template, history, timeline, context) {
+    const historyPlaceholder = '[[RMR_ARC_HISTORY_PLACEHOLDER]]';
+    const timelinePlaceholder = '[[RMR_ARC_TIMELINE_PLACEHOLDER]]';
+    let output = String(template || '')
+        .replace(/{{chapterHistory}}/gi, historyPlaceholder)
+        .replace(/{{timeline}}/gi, timelinePlaceholder);
+    output = context.substituteParams(output, context.name1, context.name2);
+    return output
+        .replaceAll(historyPlaceholder, history)
+        .replaceAll(timelinePlaceholder, timeline);
+}
+
+async function buildArcRequest(profileId) {
+    const context = getContext();
+    const allMessages = getCurrentChapterMessages();
+    if (allMessages.length < 2) {
+        throw new Error('The current chapter does not contain enough visible messages to analyze.');
+    }
+
+    const timeline = getTimelineForArcPrompt();
+    const maxTokens = await getMaxTokensForProfile(profileId);
+    const maxContext = Math.max(2048, Number(context.maxContext) || 32768);
+    const outputReserve = Math.min(Math.max(1024, maxTokens), Math.floor(maxContext * 0.35));
+    const inputBudget = Math.max(1024, maxContext - outputReserve - 512);
+    let includedMessages = allMessages;
+
+    const build = (messages) => {
+        const history = JSON.stringify(messages, null, 2);
+        const allowedIds = messages.map(message => message.id);
+        const finalReminder = `\n\n# REQUIRED OUTPUT\nReturn ONLY a JSON array. Every chapterEnd must be one of these exact message IDs: ${allowedIds.join(', ')}. Do not use chapter IDs or IDs from the timeline. No prose and no code fences.`;
+        const userPrompt = applyArcPromptMacros(settings.arc_analyzer_prompt_template, history, timeline, context) + finalReminder;
+        const systemPrompt = applyArcPromptMacros(settings.arc_analyzer_system_prompt, history, timeline, context);
+        const messagesPayload = [];
+        if (systemPrompt.trim()) messagesPayload.push({ role: 'system', content: systemPrompt });
+        messagesPayload.push({ role: 'user', content: userPrompt });
+        return { messagesPayload, allowedIds, history };
+    };
+
+    let request = build(includedMessages);
+    if (typeof context.getTokenCountAsync === 'function') {
+        const countTokens = async (payload) => {
+            const combined = payload.map(message => `${message.role}:\n${message.content}`).join('\n\n');
+            return Number(await context.getTokenCountAsync(combined)) || 0;
+        };
+
+        let tokenCount = await countTokens(request.messagesPayload);
+        if (tokenCount > inputBudget && includedMessages.length > 2) {
+            // Keep the largest recent suffix that fits. Endpoint selection benefits most from recent scene transitions.
+            let low = 0;
+            let high = includedMessages.length - 2;
+            let best = includedMessages.length - 2;
+            while (low <= high) {
+                const mid = Math.floor((low + high) / 2);
+                const candidate = build(allMessages.slice(mid));
+                const candidateCount = await countTokens(candidate.messagesPayload);
+                if (candidateCount <= inputBudget) {
+                    best = mid;
+                    high = mid - 1;
+                    request = candidate;
+                    tokenCount = candidateCount;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            includedMessages = allMessages.slice(best);
+            request = build(includedMessages);
+            tokenCount = await countTokens(request.messagesPayload);
+            oopsToast(`Arc Analyzer limited this pass to the most recent ${includedMessages.length} of ${allMessages.length} current-chapter messages to fit the context window.`);
+        }
+        if (tokenCount > inputBudget) {
+            throw new Error('The two most recent visible messages are too large for the current context window. Use a larger-context Arc Analyzer profile or create the chapter manually.');
+        }
+    }
+
+    return {
+        ...request,
+        maxTokens,
+        allowedIdSet: new Set(request.allowedIds),
+        firstAnalyzedId: request.allowedIds[0],
+        lastAnalyzedId: request.allowedIds[request.allowedIds.length - 1],
+    };
+}
+
+async function parseArcResponse(result, profileId, allowedIdSet) {
+    const content = extractResponseContent(result);
+    const nativeParsed = getContext().parseReasoningFromString?.(content);
+    const withoutNativeReasoning = nativeParsed?.content ?? content;
+    const profileParsed = await reasoningParser(withoutNativeReasoning, profileId, { strict: false });
+    const finalContent = profileParsed?.content ?? withoutNativeReasoning;
+    const parsed = parseJsonCandidate(finalContent);
+    const arcs = validateArcItems(unwrapArcItems(parsed), allowedIdSet);
+
+    if (!arcs.length) {
+        const preview = String(finalContent || content).replace(/\s+/g, ' ').slice(0, 500);
+        console.warn('[Timeline Memory] Arc Analyzer returned no usable suggestions.', {
+            parsed,
+            allowedIds: [...allowedIdSet],
+            responsePreview: preview,
+        });
+        throw new Error(`The model returned no usable arc suggestions${preview ? `. Response began: ${preview}` : ''}`);
+    }
+
+    return arcs;
 }
 
 function _sanitize(text) {
@@ -1525,21 +1765,6 @@ function _sanitize(text) {
         if (typeof DOMPurify !== 'undefined') return DOMPurify.sanitize(String(text ?? ''));
     } catch (_) { /* ignore */ }
     return String(text ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[c]));
-}
-
-/**
- * Find the first visible (non-system/non-hidden) message index
- * @returns {number} The index of the first visible message, or 0 if none found
- */
-function findFirstVisibleMessageIndex() {
-    const context = getContext();
-    const chat = context.chat || [];
-    for (let i = 0; i < chat.length; i++) {
-        if (!chat[i].is_system) {
-            return i;
-        }
-    }
-    return 0;
 }
 
 /**
@@ -1558,55 +1783,30 @@ function getMostRecentMessageId() {
  * @returns {Promise<Array>} Array of validated arc objects
  */
 async function fetchArcsFromAPI(profileOverride = null) {
-    const context = getContext();
     const profileId = profileOverride || settings.arc_profile;
+    if (!profileId) throw new Error('No Arc Analyzer profile is selected.');
 
-    if (!profileId) {
-        throw new Error('No arc analyzer profile selected');
-    }
-
-    // Build prompt content
-    const history = evaluateMacros('{{chapterHistory}}', {});
-    let prompt = settings.arc_analyzer_prompt_template || '';
-    prompt = prompt.replace(/{{chapterHistory}}/gi, history);
-    prompt = context.substituteParams(prompt, context.name1, context.name2);
-
-    let systemPrompt = '';
-    if (settings.arc_analyzer_system_prompt && settings.arc_analyzer_system_prompt.trim()) {
-        systemPrompt = settings.arc_analyzer_system_prompt;
-        systemPrompt = systemPrompt.replace(/{{chapterHistory}}/gi, history);
-        systemPrompt = context.substituteParams(systemPrompt, context.name1, context.name2);
-    }
-
-    // Prepare messages
-    const messages = [];
-    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-    messages.push({ role: 'user', content: prompt });
-
-    // Token + overrides
-    const maxTokens = await getMaxTokensForProfile(profileId);
-    const overridePayload = buildOverridePayload(profileId, maxTokens);
+    const request = await buildArcRequest(profileId);
+    const overridePayload = buildOverridePayload(profileId, request.maxTokens);
     const reasoningEffort = getReasoningEffort(profileId);
     if (reasoningEffort !== undefined) overridePayload.reasoning_effort = reasoningEffort;
     const includeReasoning = getIncludeReasoning(profileId);
     if (includeReasoning !== undefined) overridePayload.include_reasoning = includeReasoning;
 
-    // Send via ConnectionManagerRequestService
     const result = await ConnectionManagerRequestService.sendRequest(
         profileId,
-        messages,
-        maxTokens,
+        request.messagesPayload,
+        request.maxTokens,
         { includePreset: true, includeInstruct: true, stream: false },
         overridePayload,
     );
 
-    const content = result?.content || result || '';
-    const parsed = await reasoningParser(content, profileId);
-    const finalContent = parsed ? parsed.content : content;
-
-    const unfenced = stripJsonFences(finalContent);
-    const arr = tryParseJsonArray(unfenced);
-    return validateArcItems(arr);
+    return {
+        arcs: await parseArcResponse(result, profileId, request.allowedIdSet),
+        profileId,
+        firstAnalyzedId: request.firstAnalyzedId,
+        lastAnalyzedId: request.lastAnalyzedId,
+    };
 }
 
 /**
@@ -1623,7 +1823,7 @@ async function showArcPopup(arcs) {
     }
 
     // Get current position info
-    const firstVisibleId = findFirstVisibleMessageIndex();
+    const firstVisibleId = getCurrentChapterStartIndex();
     const mostRecentId = getMostRecentMessageId();
 
     // Filter out arcs that are now before the first visible message (negative range)
@@ -1652,7 +1852,7 @@ async function showArcPopup(arcs) {
             <div class="rmr-arc-popup-header">
                 <span class="rmr-arc-popup-title">Arc Analyzer</span>
                 <span class="rmr-arc-popup-position">
-                    First visible: <strong id="rmr-arc-first-visible">${firstVisibleId}</strong> |
+                    Current chapter start: <strong id="rmr-arc-first-visible">${firstVisibleId}</strong> |
                     Most recent: <strong id="rmr-arc-most-recent">${mostRecentId}</strong>
                 </span>
                 <div class="rmr-arc-popup-actions">
@@ -1729,13 +1929,14 @@ async function showArcPopup(arcs) {
                 if (settings.profile) {
                     options.profile = settings.profile;
                 }
-                await summarizeChapter(mesId, options);
+                const createdSummary = await summarizeChapter(mesId, options);
+                if (!createdSummary) throw new Error('Chapter summarization did not produce a summary.');
 
                 // Mark this arc as completed in session state (always do this)
                 arcSessionState.completedArcEnds.add(arc.chapterEnd);
 
                 // Get new position info for filtering
-                const newFirstVisible = findFirstVisibleMessageIndex();
+                const newFirstVisible = getCurrentChapterStartIndex();
                 const newMostRecent = getMostRecentMessageId();
 
                 // Filter out arcs that are now in negative range from session state
@@ -1852,10 +2053,13 @@ async function showArcPopup(arcs) {
             isInternalGeneration = true;
 
             // Fetch new arcs from API
-            const newArcs = await fetchArcsFromAPI();
+            const reanalyzeChatId = getContext().getCurrentChatId?.() || getContext().chatId || null;
+            const { arcs: newArcs, profileId } = await fetchArcsFromAPI(arcSessionState.profileId || settings.arc_profile);
+            const activeChatId = getContext().getCurrentChatId?.() || getContext().chatId || null;
+            if (activeChatId !== reanalyzeChatId) return;
 
             // Get current position info
-            const newFirstVisible = findFirstVisibleMessageIndex();
+            const newFirstVisible = getCurrentChapterStartIndex();
             const newMostRecent = getMostRecentMessageId();
 
             // Filter arcs for valid range
@@ -1869,6 +2073,7 @@ async function showArcPopup(arcs) {
             arcSessionState.chatId = context.getCurrentChatId?.() || null;
             arcSessionState.arcs = filteredArcs;
             arcSessionState.completedArcEnds = new Set();
+            arcSessionState.profileId = profileId;
 
             // Update position info in header
             const firstVisibleEl = overlayEl.querySelector('#rmr-arc-first-visible');
@@ -1933,11 +2138,12 @@ async function showArcPopup(arcs) {
 
                             const options = {};
                             if (settings.profile) options.profile = settings.profile;
-                            await summarizeChapter(mesId, options);
+                            const createdSummary = await summarizeChapter(mesId, options);
+                            if (!createdSummary) throw new Error('Chapter summarization did not produce a summary.');
 
                             arcSessionState.completedArcEnds.add(arc.chapterEnd);
 
-                            const updatedFirstVisible = findFirstVisibleMessageIndex();
+                            const updatedFirstVisible = getCurrentChapterStartIndex();
                             const updatedMostRecent = getMostRecentMessageId();
 
                             arcSessionState.arcs = arcSessionState.arcs.filter(a => {
@@ -2010,7 +2216,7 @@ async function showArcPopup(arcs) {
 
         } catch (err) {
             console.error('Re-analyze error:', err);
-            toastr.error('Failed to re-analyze arcs', 'Arc Analyzer');
+            toastr.error(describeError(err), 'Arc Analyzer');
         } finally {
             isInternalGeneration = false;
             reanalyzeBtn.disabled = false;
@@ -2022,7 +2228,8 @@ async function showArcPopup(arcs) {
 
     // Helper to close and unregister overlay
     const closeOverlay = () => {
-        arcSessionState.currentOverlay = null;
+        if (arcSessionState.currentOverlay === overlayEl) arcSessionState.currentOverlay = null;
+        document.removeEventListener('keydown', escHandler);
         overlayEl.remove();
     };
 
@@ -2040,102 +2247,65 @@ async function showArcPopup(arcs) {
     const escHandler = (e) => {
         if (e.key === 'Escape') {
             closeOverlay();
-            document.removeEventListener('keydown', escHandler);
         }
     };
     document.addEventListener('keydown', escHandler);
 
     // Register as current overlay and add to DOM
+    if (arcSessionState.currentOverlay && arcSessionState.currentOverlay !== overlayEl) {
+        arcSessionState.currentOverlay.remove();
+    }
     arcSessionState.currentOverlay = overlayEl;
     document.body.appendChild(overlayEl);
 }
 
 export async function analyzeArcs(profileOverride = null, forceReanalyze = false) {
     const context = getContext();
-    const currentChatId = context.getCurrentChatId?.() || null;
+    const currentChatId = context.getCurrentChatId?.() || context.chatId || null;
 
-    // Check if we have valid session state for this chat (and not forcing re-analysis)
-    if (!forceReanalyze &&
-        arcSessionState.chatId === currentChatId &&
-        arcSessionState.arcs.length > 0) {
-        // Reuse existing arcs - show popup and continue from where left off
+    if (arcAnalysisInProgress) {
+        toastr.warning('Arc analysis is already running.', 'Timeline Memory');
+        return;
+    }
+
+    if (!forceReanalyze
+        && arcSessionState.chatId === currentChatId
+        && arcSessionState.arcs.length > 0) {
         infoToast(translate('Resuming arc analyzer...', 'rmr_arc_resuming'));
         await showArcPopup(arcSessionState.arcs);
         return;
     }
 
-    // Mark as internal generation to prevent timeline injection
+    const profileId = profileOverride || settings.arc_profile;
+    if (!profileId) {
+        toastr.error('Select an Arc Analyzer profile first.', 'Timeline Memory');
+        return;
+    }
+
     isInternalGeneration = true;
+    arcAnalysisInProgress = true;
+    const requestId = ++arcAnalysisRequestId;
 
     try {
-        const profileId = profileOverride || settings.arc_profile;
-        if (!profileId) {
-            toastr.error('Select an Arc Analyzer profile first', 'Timeline Memory');
-            return;
-        }
-
-        // Build prompt content
-        const history = evaluateMacros('{{chapterHistory}}', {});
-        let prompt = settings.arc_analyzer_prompt_template || '';
-        prompt = prompt.replace(/{{chapterHistory}}/gi, history);
-        prompt = context.substituteParams(prompt, context.name1, context.name2);
-
-        let systemPrompt = '';
-        if (settings.arc_analyzer_system_prompt && settings.arc_analyzer_system_prompt.trim()) {
-            systemPrompt = settings.arc_analyzer_system_prompt;
-            systemPrompt = systemPrompt.replace(/{{chapterHistory}}/gi, history);
-            systemPrompt = context.substituteParams(systemPrompt, context.name1, context.name2);
-        }
-
         infoToast('Analyzing arcs...');
+        const result = await fetchArcsFromAPI(profileId);
+        const activeChatId = context.getCurrentChatId?.() || context.chatId || null;
+        if (requestId !== arcAnalysisRequestId || activeChatId !== currentChatId) return;
 
-        // Prepare messages
-        const messages = [];
-        if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-        messages.push({ role: 'user', content: prompt });
-
-        // Token + overrides
-        const maxTokens = await getMaxTokensForProfile(profileId);
-        const overridePayload = buildOverridePayload(profileId, maxTokens);
-        const reasoningEffort = getReasoningEffort(profileId);
-        if (reasoningEffort !== undefined) overridePayload.reasoning_effort = reasoningEffort;
-        const includeReasoning = getIncludeReasoning(profileId);
-        if (includeReasoning !== undefined) overridePayload.include_reasoning = includeReasoning;
-
-        // Send via ConnectionManagerRequestService
-        const result = await ConnectionManagerRequestService.sendRequest(
-            profileId,
-            messages,
-            maxTokens,
-            { includePreset: true, includeInstruct: true, stream: false },
-            overridePayload,
-        );
-
-        const content = result?.content || result || '';
-        const parsed = await reasoningParser(content, profileId);
-        const finalContent = parsed ? parsed.content : content;
-
-        const unfenced = stripJsonFences(finalContent);
-        const arr = tryParseJsonArray(unfenced);
-        const arcs = validateArcItems(arr);
-
-        if (!arcs.length) {
-            toastr.warning('No valid arc entries found in output', 'Arc Analyzer');
-        }
-
-        // Store arcs in session state
         arcSessionState.chatId = currentChatId;
-        arcSessionState.arcs = arcs;
-        // Reset completed arcs on fresh analysis
+        arcSessionState.arcs = result.arcs;
         arcSessionState.completedArcEnds = new Set();
+        arcSessionState.profileId = result.profileId;
 
-        await showArcPopup(arcs);
-    } catch (err) {
-        console.error('Arc Analyzer failure:', err);
-        toastr.error('Arc analysis failed', 'Timeline Memory');
+        await showArcPopup(result.arcs);
+    } catch (error) {
+        const message = describeError(error);
+        console.error('Arc Analyzer failure:', error);
+        toastr.error(message, 'Arc Analyzer');
     } finally {
-        // Always reset the flag when done
-        isInternalGeneration = false;
+        if (requestId === arcAnalysisRequestId) {
+            isInternalGeneration = false;
+            arcAnalysisInProgress = false;
+        }
     }
 }
-
