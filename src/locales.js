@@ -63,3 +63,13 @@ export async function loadUITranslations() {
 export function getTutorialText(key, fallback) {
     return tutorialTranslations?.[key] ?? fallback;
 }
+
+/**
+ * Return localized loading-screen facts when translations are available.
+ * @param {string[]} englishFacts English fallback facts.
+ * @returns {string[]} Localized facts or the original fallback list.
+ */
+export function getLocalizedFunFacts(englishFacts) {
+    if (!tutorialTranslations) return englishFacts;
+    return englishFacts.map((fact, index) => tutorialTranslations[`fun_fact_${index + 1}`] || fact);
+}

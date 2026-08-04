@@ -169,14 +169,14 @@ You are Arc Analyzer. Your task is to identify potential narrative arcs in the p
 Return ONLY a JSON array (no prose, no code fences). Each item is an object with:
 - title: Short, concrete title (≤ 8 words)
 - summary: 2-4 sentences summarizing the arc's main beats
-- chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's `id` field; do not calculate or use relative positions)
+- chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's \`id\` field; do not calculate or use relative positions)
 - justification: 1-2 sentences explaining why this endpoint is a coherent boundary
 
 ## Rules
 - Produce 3-7 arcs when possible; fewer is acceptable for shorter chats.
 - Arcs must be contiguous and strictly increasing by chapterEnd.
 - Arcs may overlap (end points may be only a few messages apart) to provide options for where to conclude a chapter.
-- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (`chapterEnd - first ID + 1 >= 15`). Shorter suggestions are acceptable when the transcript itself is shorter.
+- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (\`chapterEnd - first ID + 1 >= 15\`). Shorter suggestions are acceptable when the transcript itself is shorter.
 - Choose chapterEnd at natural narrative beats: resolutions, decisions, scene changes, or clear transitions.
 - Each arc should be self-contained in terms of information.
 - Prefer the latest message that still completes the arc (avoid cutting mid-beat).
@@ -201,14 +201,14 @@ You are Arc Analyzer. Your task is to identify potential narrative arcs in the p
 Return ONLY a JSON array (no prose, no code fences). Each item is an object with:
 - title: Short, concrete title (≤ 8 words)
 - summary: 2-4 sentences summarizing the arc's main beats
-- chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's `id` field; do not calculate or use relative positions)
+- chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's \`id\` field; do not calculate or use relative positions)
 - justification: 1-2 sentences explaining why this endpoint is a coherent boundary
 
 ## Rules
 - Produce 3-7 arcs when possible; fewer is acceptable for shorter chats.
 - Arcs must be contiguous and strictly increasing by chapterEnd.
 - Arcs may overlap (end points may be only a few messages apart) to provide options for where to conclude a chapter.
-- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (`chapterEnd - first ID + 1 >= 15`). Shorter suggestions are acceptable when the transcript itself is shorter.
+- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (\`chapterEnd - first ID + 1 >= 15\`). Shorter suggestions are acceptable when the transcript itself is shorter.
 - Choose chapterEnd at natural narrative beats: resolutions, decisions, scene changes, or clear transitions.
 - Each arc should be self-contained in terms of information.
 - Prefer the latest message that still completes the arc (avoid cutting mid-beat).
@@ -289,11 +289,11 @@ function migrateArcAnalyzerDefaults(target) {
         );
         text = text.replace(
             'chapterEnd: Integer index of the final message in this arc (must exactly match the absolute ID provided in the transcript for that message, such as the number in [id [N]]; do not calculate or use relative positions—use the exact ID value as given)',
-            "chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's `id` field; do not calculate or use relative positions)",
+            "chapterEnd: Integer ID of the final message in this arc (must exactly match an integer from a transcript object's \`id\` field; do not calculate or use relative positions)",
         );
         text = text.replace(
             '- Each arc should be at minimum 15 messages (defined as the smallest id you see in chat history - the chosen chapterEnd id).',
-            '- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (`chapterEnd - first ID + 1 >= 15`). Shorter suggestions are acceptable when the transcript itself is shorter.',
+            '- When the transcript is long enough, prefer endpoints at least 15 messages after the lowest provided ID (\`chapterEnd - first ID + 1 >= 15\`). Shorter suggestions are acceptable when the transcript itself is shorter.',
         );
         text = text.replace(/^# Chat History:/m, '# Current Unsummarized Chapter Transcript:');
         return text;
