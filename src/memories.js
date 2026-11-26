@@ -750,7 +750,7 @@ export function updateChapterSummary(chapterNumber, newSummary) {
 }
 
 // Get a specific chapter's full chat history
-export async function getChapterHistory(chapterNumber) {
+export async function getChapterHistory(chapterNumber, { preserveOriginal = false } = {}) {
 	if (chapterNumber < 1 || chapterNumber > timelineData.length) {
 		return null;
 	}
@@ -771,6 +771,12 @@ export async function getChapterHistory(chapterNumber) {
 
 	// Get messages from the chapter
 	const chapterMessages = chat.slice(actualStartIdx, chapter.endMsgId + 1);
+
+	// Query evidence must preserve stored text, including hidden messages.
+	// Other history consumers retain their existing prompt-regex behavior.
+	if (preserveOriginal) {
+		return chapterMessages.map(message => ({ ...message }));
+	}
 
 	// Process messages for regex/hidden
 	const processedMessages = await Promise.all(chapterMessages.map(async (message, index) => {
@@ -983,6 +989,23 @@ async function reasoningParser(str, profileId, { strict=true } = {}) {
     }
 }
 
+// Expand ordinary prompt macros before inserting source evidence, so literal
+// macros and replacement-string tokens in the transcript remain unchanged.
+function renderChapterQueryPrompt(template, values, context) {
+	const source = String(template ?? '');
+	let prefix = 'RMR_CHAPTER_QUERY_SLOT_';
+	while (source.includes(prefix)) prefix += '_';
+	const slots = [];
+	const masked = source.replace(/{{(timeline|chapterSummary|chapter|query)}}/gi, (_match, key) => {
+		const index = slots.push(String(values[key.toLowerCase()] ?? '')) - 1;
+		return `${prefix}${index}__`;
+	});
+	const rendered = context.substituteParams(masked, context.name1, context.name2);
+	return rendered.replace(new RegExp(prefix + '(\\d+)__', 'g'), (match, index) => {
+		return Number(index) < slots.length ? slots[Number(index)] : match;
+	});
+}
+
 // Query a chapter with a specific question
 export async function queryChapter(chapterNumber, query) {
 	// Initialize commandArgs if not set
@@ -1008,7 +1031,7 @@ export async function queryChapter(chapterNumber, query) {
 			return msg;
 		}
 
-		const chapterHistory = await getChapterHistory(chapterNumber);
+		const chapterHistory = await getChapterHistory(chapterNumber, { preserveOriginal: true });
 		if (!chapterHistory) {
 			const msg = `Chapter ${chapterNumber} not found.`;
 			errorToast(msg);
@@ -1029,33 +1052,17 @@ export async function queryChapter(chapterNumber, query) {
 		debug(`Timeline context length: ${timelineStr.length} characters`);
 		debug(`Query: ${query}`);
 
-		// Build the prompt - for now, use simple string replacement to ensure it works
-		let prompt = settings.chapter_query_prompt_template;
-
-		// Replace macros in order - most specific first
-		prompt = prompt.replace(/{{timeline}}/gi, timelineStr);
-		prompt = prompt.replace(/{{chapter}}/gi, chapterContext);
-		// Also replace {{chapterSummary}} with the actual chapter summary
-		prompt = prompt.replace(/{{chapterSummary}}/gi, chapter.summary);
-		prompt = prompt.replace(/{{query}}/gi, query);
-
-		// Then use substituteParams for any remaining standard macros like {{char}}, {{user}}, etc.
 		const context = getContext();
-		prompt = context.substituteParams(prompt, context.name1, context.name2);
-
-		// Process system prompt with the same macro replacements
-		let systemPrompt = '';
-		if (settings.chapter_query_system_prompt && settings.chapter_query_system_prompt.trim()) {
-			systemPrompt = settings.chapter_query_system_prompt;
-			// Replace the same macros in system prompt
-			systemPrompt = systemPrompt.replace(/{{timeline}}/gi, timelineStr);
-			systemPrompt = systemPrompt.replace(/{{chapter}}/gi, chapterContext);
-			// Also replace {{chapterSummary}} with the actual chapter summary
-			systemPrompt = systemPrompt.replace(/{{chapterSummary}}/gi, chapter.summary);
-			systemPrompt = systemPrompt.replace(/{{query}}/gi, query);
-			// Also substitute standard params
-			systemPrompt = context.substituteParams(systemPrompt, context.name1, context.name2);
-		}
+		const promptValues = {
+			timeline: timelineStr,
+			chapter: chapterContext,
+			chaptersummary: chapter.summary,
+			query,
+		};
+		const prompt = renderChapterQueryPrompt(settings.chapter_query_prompt_template, promptValues, context);
+		const systemPrompt = settings.chapter_query_system_prompt?.trim()
+			? renderChapterQueryPrompt(settings.chapter_query_system_prompt, promptValues, context)
+			: '';
 
 		debug(`Final prompt length: ${prompt.length} characters`);
 		debug(`System prompt length: ${systemPrompt.length} characters`);
@@ -1166,7 +1173,7 @@ export async function queryChapters(startChapter, endChapter, query) {
 		const chapterSummaries = [];
 
 		for (let i = startChapter; i <= endChapter; i++) {
-			const chapterHistory = await getChapterHistory(i);
+			const chapterHistory = await getChapterHistory(i, { preserveOriginal: true });
 			if (!chapterHistory) {
 				const msg = `Chapter ${i} not found.`;
 				errorToast(msg);
@@ -1198,33 +1205,17 @@ export async function queryChapters(startChapter, endChapter, query) {
 		debug(`Timeline context length: ${timelineStr.length} characters`);
 		debug(`Query: ${query}`);
 
-		// Build the prompt - use simple string replacement to ensure it works
-		let prompt = settings.chapter_query_prompt_template;
-
-		// Replace macros in order - most specific first
-		prompt = prompt.replace(/{{timeline}}/gi, timelineStr);
-		prompt = prompt.replace(/{{chapter}}/gi, allChaptersContext);
-		// Replace {{chapterSummary}} with all chapter summaries
-		prompt = prompt.replace(/{{chapterSummary}}/gi, allSummariesContext);
-		prompt = prompt.replace(/{{query}}/gi, query);
-
-		// Then use substituteParams for any remaining standard macros like {{char}}, {{user}}, etc.
 		const context = getContext();
-		prompt = context.substituteParams(prompt, context.name1, context.name2);
-
-		// Process system prompt with the same macro replacements
-		let systemPrompt = '';
-		if (settings.chapter_query_system_prompt && settings.chapter_query_system_prompt.trim()) {
-			systemPrompt = settings.chapter_query_system_prompt;
-			// Replace the same macros in system prompt
-			systemPrompt = systemPrompt.replace(/{{timeline}}/gi, timelineStr);
-			systemPrompt = systemPrompt.replace(/{{chapter}}/gi, allChaptersContext);
-			// Replace {{chapterSummary}} with all chapter summaries
-			systemPrompt = systemPrompt.replace(/{{chapterSummary}}/gi, allSummariesContext);
-			systemPrompt = systemPrompt.replace(/{{query}}/gi, query);
-			// Also substitute standard params
-			systemPrompt = context.substituteParams(systemPrompt, context.name1, context.name2);
-		}
+		const promptValues = {
+			timeline: timelineStr,
+			chapter: allChaptersContext,
+			chaptersummary: allSummariesContext,
+			query,
+		};
+		const prompt = renderChapterQueryPrompt(settings.chapter_query_prompt_template, promptValues, context);
+		const systemPrompt = settings.chapter_query_system_prompt?.trim()
+			? renderChapterQueryPrompt(settings.chapter_query_system_prompt, promptValues, context)
+			: '';
 
 		debug(`Final prompt length: ${prompt.length} characters`);
 		debug(`System prompt length: ${systemPrompt.length} characters`);

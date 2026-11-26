@@ -192,7 +192,7 @@ Enable **Tool/Function Calls for Chapter Queries** to register two tools for the
 
 ### `query_timeline_chapter`
 
-Queries one chapter by its one-based chapter number. The request includes:
+Use when exact dialogue, actions, reactions, or scene details from a known chapter are missing or unclear in compressed narrative context or chapter summaries. Do not guess chapter numbers. The request includes:
 
 - the stored chapter summary
 - the complete original chapter messages
@@ -200,7 +200,9 @@ Queries one chapter by its one-based chapter number. The request includes:
 
 ### `query_timeline_chapters`
 
-Queries one contiguous range of chapters.
+Use when the needed event, conversation, sequence of actions, or development spans multiple known chapters. Request only the smallest relevant contiguous range and do not guess chapter numbers.
+
+Both tools send the stored original chapter messages, including hidden messages, to the configured Chapter Query Profile. The query path does not apply prompt regexes to the source messages or expand literal macros inside the transcript. The main model receives the query model’s answer, not an automatic full transcript dump. Ask for verbatim source quotations when exact wording matters. Neither tool changes stored chat messages or requires a duplicate archive. Narrative Compressor can reduce the active generation context without altering this source history, provided the original chat messages and chapter boundaries remain intact.
 
 **Max Chapters per Query** limits the size of a range request. The default is `3`; set it to `0` for no extension-enforced limit.
 

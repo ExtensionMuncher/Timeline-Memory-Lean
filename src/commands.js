@@ -55,7 +55,7 @@ function registerChapterQueryTools() {
     context.ToolManager.registerFunctionTool({
         name: 'query_timeline_chapter',
         displayName: 'Query Timeline Chapter',
-        description: 'Use when the scene depends on continuity from one specific timeline chapter.',
+        description: 'Use when exact dialogue, actions, reactions, or scene details from one specific timeline chapter are missing, ambiguous, or insufficiently preserved in compressed narrative context or chapter summaries. The Chapter Query model examines the original uncompressed messages, including hidden messages, and answers your question. Ask for verbatim quotations when exact wording matters. Do not guess chapter numbers.',
         stealth: false,
         parameters: {
             type: 'object',
@@ -67,7 +67,7 @@ function registerChapterQueryTools() {
                 },
                 query: {
                     type: 'string',
-                    description: 'The question to ask about the chapter',
+                    description: 'A focused question about the original chapter messages. Request verbatim source quotations if exact wording matters.',
                 },
             },
             required: ['chapterNumber', 'query'],
@@ -88,7 +88,7 @@ function registerChapterQueryTools() {
     context.ToolManager.registerFunctionTool({
         name: 'query_timeline_chapters',
         displayName: 'Query Timeline Chapters',
-        description: `Use when the scene depends on continuity across a narrow range of timeline chapters.${limitDescription}`,
+        description: `Use when reconstructing an extended event, conversation, sequence of actions, or development spanning multiple timeline chapters that compressed narrative context or summaries cannot adequately resolve. The Chapter Query model examines the original uncompressed messages, including hidden messages, and answers your question. Request only the smallest relevant contiguous range. Ask for verbatim quotations when exact wording matters. Do not guess chapter numbers.${limitDescription}`,
         stealth: false,
         parameters: {
             type: 'object',
@@ -105,7 +105,7 @@ function registerChapterQueryTools() {
                 },
                 query: {
                     type: 'string',
-                    description: 'The question to ask about the chapters',
+                    description: 'A focused question spanning the selected chapters. Request verbatim source quotations if exact wording matters.',
                 },
             },
             required: ['startChapter', 'endChapter', 'query'],
